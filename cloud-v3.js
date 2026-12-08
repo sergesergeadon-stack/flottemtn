@@ -298,9 +298,12 @@ async function enterApp(session) {
   STATE.auth = { role: p.data.role, name: p.data.name || session.user.email,
                  company: p.data.role === "admin" ? "" : (p.data.company || ""),
                  userId: session.user.id, email: session.user.email };
+  STATE.auth.companies = p.data.role === "admin" ? [] :
+    [STATE.auth.company].concat(p.data.extra_companies || []).filter(function (c, i, a) { return c && a.indexOf(c) === i; });
   var ok = await cloudLoadAll();
   if (!ok) return;
   startApp();
+  applyMultiCompanies();
   startRealtime();
   var btn = document.getElementById("btn-sync-now");
   if (btn && STATE.auth.role === "admin") btn.style.display = "inline-block";
@@ -335,7 +338,7 @@ async function loadRHUsers() {
   try {
     var d = await callRHUsers({ action: "list" });
     STATE.rhUsers = (d.users || []).filter(function (u) { return u.role === "rh"; }).map(function (u) {
-      return { _uid: u.user_id, name: u.name, company: u.company, login: u.email,
+      return { _uid: u.user_id, name: u.name, company: u.company, extra: u.extra_companies || [], login: u.email,
                createdAt: u.created_at ? new Date(u.created_at).toLocaleDateString("fr-FR") : "" };
     });
   } catch (e) { console.warn("loadRHUsers", e); }
@@ -357,10 +360,11 @@ renderUsers = function () {
     return '<div class="user-card"><div style="flex:1;min-width:0">' +
       '<div style="font-weight:700;font-size:13px">' + esc(u.name) + '</div>' +
       '<div style="font-size:11px;color:var(--muted);margin-top:3px;display:flex;flex-wrap:wrap;gap:8px">' +
-      '<span>🏢 <strong style="color:var(--purple)">' + esc(u.company) + '</strong></span>' +
+      '<span>🏢 <strong style="color:var(--purple)">' + esc([u.company].concat(u.extra || []).join(" + ")) + '</strong></span>' +
       '<span>📧 <span style="color:var(--blue)">' + esc(u.login) + '</span></span>' +
       (u.createdAt ? '<span>📅 ' + esc(u.createdAt) + '</span>' : '') +
       '</div></div>' +
+      '<button class="btn btn-dark btn-sm" style="flex-shrink:0" title="Sociétés gérées" onclick="editUserCompanies(\'' + u._uid + '\')">🏢</button>' +
       '<button class="btn btn-dark btn-sm" style="flex-shrink:0" title="Nouveau mot de passe" onclick="resetUserPassword(\'' + u._uid + '\')">🔑</button>' +
       '<button class="btn btn-red btn-sm" style="flex-shrink:0" onclick="deleteUser(\'' + u._uid + '\')">🗑️</button>' +
       '</div>';
@@ -482,3 +486,59 @@ populateSettingsStats = function () {
     else { var e = document.getElementById("login-email"); if (e) e.focus(); }
   } catch (e) { console.warn(e); }
 })();
+
+
+// ─── RH qui gère plusieurs sociétés ──────────────────────────────
+// Côté RH : afficher toutes ses sociétés et limiter le choix « Société » à celles-ci.
+function applyMultiCompanies() {
+  if (!STATE.auth || STATE.auth.role !== "rh" || (STATE.auth.companies || []).length < 2) return;
+  var label = STATE.auth.companies.join(" + ");
+  var n = document.getElementById("user-name-display");
+  if (n) n.textContent = STATE.auth.name + " · " + label;
+  var sub = document.getElementById("rh-submitter");
+  if (sub) sub.textContent = STATE.auth.name + " — " + label;
+  var sel = document.getElementById("rh-societe");
+  if (sel) sel.innerHTML = STATE.auth.companies.map(function (c) { return "<option>" + esc(c) + "</option>"; }).join("");
+  var f = document.getElementById("filter-soc");
+  if (f) f.innerHTML = '<option value="ALL">Toutes mes sociétés</option>' +
+    STATE.auth.companies.map(function (c) { return "<option>" + esc(c) + "</option>"; }).join("");
+}
+
+// Côté Admin : choisir les sociétés supplémentaires d'un compte RH
+function editUserCompanies(userId) {
+  var u = STATE.rhUsers.find(function (x) { return x._uid === userId; });
+  if (!u) return;
+  var old = document.getElementById("mc-modal"); if (old) old.remove();
+  var box = document.createElement("div");
+  box.id = "mc-modal";
+  box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px";
+  var list = SOCIETES.filter(function (c) { return c !== u.company; }).map(function (c, i) {
+    var on = (u.extra || []).indexOf(c) >= 0 ? " checked" : "";
+    return '<label style="display:flex;align-items:center;gap:10px;padding:8px 4px;font-size:14px;cursor:pointer">' +
+      '<input type="checkbox" value="' + esc(c) + '"' + on + ' style="width:18px;height:18px"> ' + esc(c) + '</label>';
+  }).join("");
+  box.innerHTML = '<div class="card" style="max-width:420px;width:100%;max-height:85vh;overflow-y:auto;margin:0">' +
+    '<div style="font-weight:800;font-size:15px;margin-bottom:4px">🏢 Sociétés gérées</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">' + esc(u.name) +
+    ' — société principale : <strong style="color:var(--purple)">' + esc(u.company) + '</strong>.<br>Cochez les autres sociétés que ce RH doit aussi gérer.</div>' +
+    '<div id="mc-list">' + list + '</div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">' +
+    '<button class="btn btn-dark" id="mc-cancel">Annuler</button>' +
+    '<button class="btn btn-green" id="mc-save">✓ Enregistrer</button></div></div>';
+  document.body.appendChild(box);
+  document.getElementById("mc-cancel").onclick = function () { box.remove(); };
+  box.addEventListener("click", function (e) { if (e.target === box) box.remove(); });
+  document.getElementById("mc-save").onclick = async function () {
+    var extra = Array.from(box.querySelectorAll("#mc-list input:checked")).map(function (i) { return i.value; });
+    this.disabled = true; this.textContent = "Enregistrement…";
+    var res = await SB.from("flotte_profiles").update({ extra_companies: extra }).eq("user_id", userId).select("user_id");
+    if (res.error || !res.data || !res.data.length) {
+      showToast("⚠️ Échec : " + (res.error ? res.error.message : "aucune modification"), "warn");
+      this.disabled = false; this.textContent = "✓ Enregistrer"; return;
+    }
+    u.extra = extra;
+    box.remove();
+    renderUsers();
+    showToast("✅ " + u.name + " gère : " + [u.company].concat(extra).join(" + "));
+  };
+}
