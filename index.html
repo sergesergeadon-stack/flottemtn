@@ -757,11 +757,7 @@
             <div class="field"><div class="lbl">Email <span class="lbl-req">*</span></div><input type="email" id="new-user-login" placeholder="jean.kouassi@porteo.ci"></div>
             <div class="field">
               <div class="lbl">Société <span class="lbl-req">*</span></div>
-              <select id="new-user-company">
-                <option>ADRESS IMMO</option><option>AXE DECO</option><option>BSTEEL</option><option>BWOOD</option>
-                <option>CONSIEGERIE +</option><option>EKACICO</option><option>GRAVEL IVOIRE</option>
-                <option>MAITRE JARDIN</option><option selected>PORTEO BTP</option><option>PORTEO SA</option><option>TECHNIC-BETON</option>
-              </select>
+              <select id="new-user-company"><option>ADRESS IMMO</option><option>AXE DECO</option><option>BSTEEL</option><option>BWOOD</option><option>CONSIEGERIE +</option><option>EKACICO</option><option>GRAVEL IVOIRE</option><option>LA SIGNATURE &amp; CO</option><option>MAITRE JARDIN</option><option selected>PORTEO BTP</option><option>PORTEO BTP GABON</option><option>PORTEO GROUP</option><option>PORTEO IMMOBILIER</option><option>PORTEO SA</option><option>TECHNIC-BETON</option></select>
             </div>
             <div class="field"><div class="lbl">Mot de passe <span class="lbl-req">*</span></div><input type="text" id="new-user-password" placeholder="Ex: Porteo2025!"></div>
           </div>
@@ -1451,7 +1447,7 @@ async function gsLoadAll() {
 
 
 
-const SOCIETES = ["ADRESS IMMO","AXE DECO","BSTEEL","BWOOD","CONSIEGERIE +","EKACICO","GRAVEL IVOIRE","MAITRE JARDIN","PORTEO BTP","PORTEO SA","TECHNIC-BETON"];
+const SOCIETES = ["ADRESS IMMO", "AXE DECO", "BSTEEL", "BWOOD", "CONSIEGERIE +", "EKACICO", "GRAVEL IVOIRE", "LA SIGNATURE & CO", "MAITRE JARDIN", "PORTEO BTP", "PORTEO BTP GABON", "PORTEO GROUP", "PORTEO IMMOBILIER", "PORTEO SA", "TECHNIC-BETON"];
 const PLACEHOLDERS = new Set(["",".","-","--","---","----","------","nan","NaN","None","INDISPONIBLE","SONNE","DECROCHE PAS DE REPONSE","EN OBSERVATION","EN ATTENTE D'INFO","0","00","000","N/A","n/a","NA","nd","ND","?","/"]);
 const KEY_FIELDS = ["nom","fonction","dotation","societe","zone","mtrl"];
 
@@ -5435,6 +5431,6 @@ try { loadAll(); } catch(e) { console.warn('loadAll error:', e); }
 try { applyTheme(); } catch(e) {}
 try { document.getElementById("login-screen").style.display = "flex"; } catch(e) {}
 </script>
-<script src="cloud-v3.js?v=3"></script>
+<script src="cloud-v3.js?v=4"></script>
 </body>
 </html>

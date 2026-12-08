@@ -61,7 +61,14 @@ async function sbSelectAll(table, orderCol) {
 }
 
 // Instantané de ce qui est dans le cloud (pour savoir quoi supprimer)
-var CLOUD_SNAP = { flotte_records: new Set(), flotte_requests: new Set(), flotte_journal: new Set() };
+// uid -> contenu tel qu'il est sur le serveur (pour n'envoyer que ce qui a changé)
+var CLOUD_SNAP = { flotte_records: new Map(), flotte_requests: new Map(), flotte_journal: new Map() };
+var TABLE_FIELDS = function (t) { return t === "flotte_records" ? REC_FIELDS : t === "flotte_requests" ? REQ_FIELDS : JRN_FIELDS; };
+function snapOf(table, list) {
+  var f = TABLE_FIELDS(table), m = new Map();
+  list.forEach(function (o) { m.set(rowUid(o), JSON.stringify(toRow(o, f))); });
+  return m;
+}
 
 async function cloudLoadAll() {
   DB_STATUS = "syncing"; updateSyncIndicator();
@@ -77,9 +84,9 @@ async function cloudLoadAll() {
     STATE.requests = reqs.map(fromRow);
     STATE.journal  = jrn.map(fromRow).reverse();
 
-    CLOUD_SNAP.flotte_records  = new Set(STATE.records.map(rowUid));
-    CLOUD_SNAP.flotte_requests = new Set(STATE.requests.map(rowUid));
-    CLOUD_SNAP.flotte_journal  = new Set(STATE.journal.map(rowUid));
+    CLOUD_SNAP.flotte_records  = snapOf("flotte_records", STATE.records);
+    CLOUD_SNAP.flotte_requests = snapOf("flotte_requests", STATE.requests);
+    CLOUD_SNAP.flotte_journal  = snapOf("flotte_journal", STATE.journal);
 
     if (isAdmin) await loadRHUsers();
     _origSaveAll();
@@ -118,12 +125,16 @@ async function deleteChunks(table, uids) {
   }
 }
 async function syncTable(table, list, fields) {
-  var rows = list.map(function (o) { var r = toRow(o, fields); r.uid = rowUid(o); return r; });
-  var current = new Set(rows.map(function (r) { return r.uid; }));
-  var removed = Array.from(CLOUD_SNAP[table]).filter(function (u) { return !current.has(u); });
-  await upsertChunks(table, rows, false);
+  var snap = CLOUD_SNAP[table], next = new Map(), changed = [];
+  list.forEach(function (o) {
+    var uid = rowUid(o), r = toRow(o, fields), j = JSON.stringify(r);
+    next.set(uid, j);
+    if (snap.get(uid) !== j) { r.uid = uid; changed.push(r); }
+  });
+  var removed = Array.from(snap.keys()).filter(function (u) { return !next.has(u); });
+  if (changed.length) await upsertChunks(table, changed, false);
   if (removed.length) await deleteChunks(table, removed);
-  CLOUD_SNAP[table] = current;
+  CLOUD_SNAP[table] = next;
 }
 
 async function cloudPush() {
@@ -145,7 +156,7 @@ async function cloudPush() {
         var res = await SB.from("flotte_requests").insert(row);
         // 23505 = déjà enregistrée (envoyée juste avant par le formulaire)
         if (res.error && res.error.code !== "23505") throw new Error(res.error.message);
-        CLOUD_SNAP.flotte_requests.add(rowUid(fresh[i]));
+        CLOUD_SNAP.flotte_requests.set(rowUid(fresh[i]), JSON.stringify(toRow(fresh[i], REQ_FIELDS)));
       }
     }
     DB_STATUS = "ok";
@@ -163,22 +174,72 @@ window.addEventListener("beforeunload", function (e) {
   if (_pushTimer || _pushing) { e.preventDefault(); e.returnValue = ""; }
 });
 
-// Rafraîchir les demandes RH côté admin toutes les 60 s
-setInterval(async function () {
-  if (!STATE.auth || STATE.auth.role !== "admin" || _pushTimer || _pushing) return;
+// ─── Mise à jour en temps réel entre navigateurs ─────────────────
+// Dès qu'un autre poste modifie la base, on recharge la table concernée.
+var _rtTimer = null, _rtTables = new Set(), _rtChannel = null;
+function rerenderAll() {
+  ["renderTable", "updateStats", "buildNav", "renderPending", "renderJournal", "renderPendingTable", "populateSettingsStats"]
+    .forEach(function (fn) { try { if (typeof window[fn] === "function") window[fn](); } catch (e) {} });
+}
+async function refreshTables(tables, notify) {
+  if (!STATE.auth) return;
+  if (_pushTimer || _pushing) { tables.forEach(function (t) { _rtTables.add(t); }); scheduleRefresh(); return; }
+  var changedAny = false, newReq = false;
+  for (var i = 0; i < tables.length; i++) {
+    var t = tables[i];
+    try {
+      var rows = await sbSelectAll(t, "uid");
+      if (_pushTimer || _pushing) { _rtTables.add(t); scheduleRefresh(); return; }
+      var list = rows.map(fromRow);
+      if (t === "flotte_records") {
+        list.forEach(function (o) { o.msisdn = normMsisdn(o.msisdn) || o.msisdn || ""; });
+        list.sort(function (a, b) { return (parseInt(a.id) || 0) - (parseInt(b.id) || 0); });
+      }
+      var snap = snapOf(t, list), old = CLOUD_SNAP[t], same = snap.size === old.size;
+      if (same) snap.forEach(function (v, k) { if (old.get(k) !== v) same = false; });
+      if (same) continue;
+      if (t === "flotte_requests") newReq = Array.from(snap.keys()).some(function (k) { return !old.has(k); });
+      if (t === "flotte_records") STATE.records = list;
+      else STATE.requests = list;
+      CLOUD_SNAP[t] = snap;
+      changedAny = true;
+    } catch (e) { console.warn("refresh", t, e); }
+  }
+  if (changedAny) {
+    _origSaveAll();
+    rerenderAll();
+    if (notify) showToast(newReq && STATE.auth.role === "admin" ? "🔔 Nouvelle(s) demande(s) RH" : "🔄 Données mises à jour");
+  }
+}
+function scheduleRefresh() {
+  clearTimeout(_rtTimer);
+  _rtTimer = setTimeout(function () {
+    var t = Array.from(_rtTables); _rtTables.clear();
+    if (t.length) refreshTables(t, true);
+  }, 800);
+}
+function startRealtime() {
+  if (_rtChannel) return;
   try {
-    var reqs = await sbSelectAll("flotte_requests", "uid");
-    if (_pushTimer || _pushing) return;
-    var before = STATE.requests.map(rowUid).join(",");
-    STATE.requests = reqs.map(fromRow);
-    CLOUD_SNAP.flotte_requests = new Set(STATE.requests.map(rowUid));
-    if (STATE.requests.map(rowUid).join(",") !== before) {
-      _origSaveAll();
-      try { updateStats(); buildNav(); renderPending(); } catch (e) {}
-      showToast("🔔 Nouvelle(s) demande(s) RH");
-    }
-  } catch (e) {}
-}, 60000);
+    _rtChannel = SB.channel("flotte-live")
+      .on("postgres_changes", { event: "*", schema: "public", table: "flotte_records" }, function () { _rtTables.add("flotte_records"); scheduleRefresh(); })
+      .on("postgres_changes", { event: "*", schema: "public", table: "flotte_requests" }, function () { _rtTables.add("flotte_requests"); scheduleRefresh(); })
+      .subscribe(function (status) { window.FLOTTE_RT_STATUS = status; });
+  } catch (e) { console.warn("realtime", e); }
+}
+function stopRealtime() {
+  if (_rtChannel) { try { SB.removeChannel(_rtChannel); } catch (e) {} _rtChannel = null; }
+}
+// Filet de sécurité si le temps réel est bloqué par le réseau : vérification toutes les 20 s
+setInterval(function () {
+  if (!STATE.auth || document.hidden) return;
+  if (window.FLOTTE_RT_STATUS === "SUBSCRIBED") return;
+  refreshTables(["flotte_records", "flotte_requests"], true);
+}, 20000);
+// En revenant sur l'onglet (téléphone déverrouillé, etc.), on se remet à jour
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden && STATE.auth) refreshTables(["flotte_records", "flotte_requests"], true);
+});
 
 // Les anciennes fonctions de synchro pointent maintenant vers le cloud v3
 gsSaveAll = async function () { clearTimeout(_pushTimer); await cloudPush(); };
@@ -240,6 +301,7 @@ async function enterApp(session) {
   var ok = await cloudLoadAll();
   if (!ok) return;
   startApp();
+  startRealtime();
   var btn = document.getElementById("btn-sync-now");
   if (btn && STATE.auth.role === "admin") btn.style.display = "inline-block";
 }
@@ -247,6 +309,7 @@ async function enterApp(session) {
 logout = async function () {
   clearTimeout(_pushTimer);
   if (_pushTimer || _pushing) await cloudPush();
+  stopRealtime();
   await SB.auth.signOut();
   STATE.auth = null; STATE.records = []; STATE.requests = []; STATE.journal = []; STATE.rhUsers = [];
   try { ["records", "requests", "journal", "rhUsers"].forEach(function (k) { localStorage.removeItem("flotte_" + k); }); } catch (e) {}
