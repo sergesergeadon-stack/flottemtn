@@ -542,3 +542,180 @@ function editUserCompanies(userId) {
     showToast("✅ " + u.name + " gère : " + [u.company].concat(extra).join(" + "));
   };
 }
+
+// ─── Facture MTN : appliquer au choix, ligne par ligne ───────────
+// Rien ne change dans la base tant que l'admin n'a pas choisi.
+var FACT_ARCH = new Map();           // msisdn (9 derniers chiffres) -> motif d'archivage
+var FACT_HIDE_ARCH = true;           // masquer par défaut les numéros déjà retirés
+function k9(m) { return String(m || "").replace(/\D/g, "").slice(-9); }
+
+async function loadArchivedSet() {
+  try {
+    var rows = await sbSelectAll("flotte_archives", "uid");
+    FACT_ARCH = new Map();
+    rows.forEach(function (a) { if (a.msisdn) FACT_ARCH.set(k9(a.msisdn), a.motif || "Retiré"); });
+  } catch (e) { console.warn("archives", e); }
+}
+
+var _origRunComparison = runComparison;
+runComparison = function () {
+  _origRunComparison();
+  styleApplyAllButton();
+  loadArchivedSet().then(function () {
+    styleApplyAllButton();
+    if (COMP_RESULT) try { switchFactureTab(FACTURE_TAB); } catch (e) {}
+  });
+};
+
+function styleApplyAllButton() {
+  var b = document.getElementById("btn-sync-base-facture");
+  if (!b || !COMP_RESULT) return;
+  var c = COMP_RESULT, retires = c.newNums.filter(function (r) { return FACT_ARCH.has(k9(r.msisdn)); }).length;
+  b.style.background = "var(--s2)"; b.style.borderColor = "var(--brd)"; b.style.color = "var(--text)";
+  b.onmouseover = null; b.onmouseout = null;
+  b.innerHTML = '<div style="font-size:13px;color:var(--yellow)">👉 Rien n\'est modifié automatiquement. Choisissez ligne par ligne dans les onglets ci-dessous.</div>' +
+    '<div style="font-size:11px;font-weight:400;color:var(--muted);margin-top:6px">' +
+    (retires ? '📦 ' + retires + ' des « nouveaux » sont des numéros que vous avez retirés (non-répondants) — ils sont masqués par défaut.<br>' : '') +
+    'Ou cliquez ici pour <u>tout appliquer d\'un coup</u> (+' + c.newNums.length + ' ajouts · ✏️ ' + c.modNums.length +
+    ' dotations · 📦 ' + c.delNums.length + ' archivés)</div>';
+}
+
+// Tout appliquer : version sûre (aucune suppression brute, les absents vont aux archives)
+syncBaseAvecFacture = async function () {
+  if (!COMP_RESULT || !FACTURE_DATA) { showToast("Lancez d'abord la comparaison", "warn"); return; }
+  var c = COMP_RESULT;
+  var retires = c.newNums.filter(function (r) { return FACT_ARCH.has(k9(r.msisdn)); }).length;
+  var msg = "TOUT APPLIQUER d'un coup ?\n\n" +
+    "➕ " + c.newNums.length + " numéros ajoutés à la base" + (retires ? " (dont " + retires + " que vous aviez retirés !)" : "") + "\n" +
+    "✏️ " + c.modNums.length + " dotations remplacées par celles de la facture\n" +
+    "📦 " + c.delNums.length + " numéros absents de la facture → archivés (pas supprimés)\n\n" +
+    "Pour choisir ligne par ligne, cliquez Annuler et utilisez les onglets.";
+  if (!confirm(msg)) return;
+  if (retires && prompt("Attention : cela remet " + retires + " numéros retirés dans la base.\nTapez OUI pour confirmer.") !== "OUI") return;
+  document.querySelectorAll(".new-chk").forEach(function (x) { x.checked = true; });
+  var newRows = c.newNums.map(function (r) {
+    return { msisdn: r.msisdn, nom: r.nom_facture || "", fonction: "", dotation: r.dotation_facture || "", societe: "", zone: "", imsi: "", req_uid: null };
+  });
+  var dateF = new Date().toLocaleDateString("fr-FR");
+  newRows.forEach(function (r) {
+    if (STATE.records.find(function (x) { return x.msisdn === r.msisdn; })) return;
+    STATE.records.push({ _uid: uid(), id: nextId(), msisdn: r.msisdn, nom: r.nom, fonction: "", dotation: r.dotation,
+      societe: "", zone: "", mtrl: "", imsi: "", remarques: "Ajout via facture MTN " + dateF });
+    addJournalEntry({ type: "AJOUT", date: fmtNow(), msisdn: r.msisdn, nom: r.nom, dotation: r.dotation, motif: "Facture MTN " + dateF });
+  });
+  c.modNums.forEach(function (r) {
+    var rec = STATE.records.find(function (x) { return x.msisdn === r.msisdn; });
+    if (rec && r.dotation_facture) {
+      rec.dotation = r.dotation_facture;
+      addJournalEntry({ type: "DOTATION", date: fmtNow(), msisdn: r.msisdn, nom: rec.nom, dotation: r.dotation_facture, motif: "Facture MTN " + dateF });
+    }
+  });
+  var ok = await archiveNumbers(c.delNums.map(function (r) { return r.msisdn; }), "Absent de la facture MTN " + dateF);
+  if (!ok) return;
+  saveAll(); try { updateStats(); renderTable(); buildNav(); } catch (e) {}
+  runComparison();
+  showToast("✅ Facture appliquée");
+};
+
+// Archiver des numéros : copie dans les archives puis retrait de la base
+async function archiveNumbers(msisdns, motif) {
+  var recs = STATE.records.filter(function (r) { return msisdns.indexOf(r.msisdn) >= 0; });
+  if (!recs.length) return true;
+  var now = new Date(), d = now.toLocaleDateString("fr-FR") + " " + now.toTimeString().slice(0, 5);
+  var rows = recs.map(function (r) {
+    return { uid: rowUid(r) + "_arch_" + now.getTime(), date_retrait: d, msisdn: r.msisdn || "", nom: r.nom || "",
+      fonction: r.fonction || "", dotation: r.dotation || "", societe: r.societe || "", zone: r.zone || "",
+      mtrl: r.mtrl || "", imsi: r.imsi || "", motif: motif, retire_par: STATE.auth.name || "Administrateur" };
+  });
+  var res = await SB.from("flotte_archives").insert(rows);
+  if (res.error) { showToast("⚠️ Archivage impossible : " + res.error.message + " — rien n'a été retiré", "warn"); return false; }
+  var set = new Set(recs.map(rowUid));
+  STATE.records = STATE.records.filter(function (r) { return !set.has(rowUid(r)); });
+  recs.forEach(function (r) {
+    addJournalEntry({ type: "RETRAIT", date: fmtNow(), msisdn: r.msisdn, nom: r.nom, dotation: r.dotation, societe: r.societe, motif: motif });
+    FACT_ARCH.set(k9(r.msisdn), motif);
+  });
+  return true;
+}
+
+var _origRenderFacturePanel = renderFacturePanel;
+renderFacturePanel = function (tab) {
+  _origRenderFacturePanel(tab);
+  if (!COMP_RESULT) return;
+  var panel = document.getElementById("facture-panel-" + tab);
+  if (tab === "new") decorateNewPanel(panel);
+  if (tab === "del" && COMP_RESULT.delNums.length) renderDelPanel(panel);
+};
+
+function decorateNewPanel(panel) {
+  var n = 0;
+  panel.querySelectorAll("tr[data-msisdn]").forEach(function (tr) {
+    var motif = FACT_ARCH.get(k9(tr.dataset.msisdn));
+    if (!motif) return;
+    n++;
+    tr.dataset.retire = "1";
+    var cells = tr.querySelectorAll("td");
+    var last = cells[cells.length - 1];
+    last.innerHTML = '<span class="badge" style="background:var(--orange)22;color:var(--orange);border:1px solid var(--orange)" title="' +
+      esc(motif) + '">📦 Retiré de la flotte</span>';
+    if (FACT_HIDE_ARCH) tr.style.display = "none";
+  });
+  if (!n) return;
+  var bar = panel.firstElementChild;
+  if (!bar) return;
+  var lab = document.createElement("label");
+  lab.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--orange);width:100%";
+  lab.innerHTML = '<input type="checkbox" ' + (FACT_HIDE_ARCH ? "checked" : "") + ' style="width:14px;height:14px"> ' +
+    'Masquer les ' + n + ' numéros que vous avez retirés (non-répondants) — ' +
+    (panel.querySelectorAll("tr[data-msisdn]").length - n) + ' vrais nouveaux';
+  lab.querySelector("input").onchange = function () { FACT_HIDE_ARCH = this.checked; renderFacturePanel("new"); };
+  bar.appendChild(lab);
+}
+// « Tout sélectionner » ne coche que les lignes visibles
+toggleAllNew = function (checked) {
+  document.querySelectorAll(".new-chk").forEach(function (c) {
+    var tr = c.closest("tr"); c.checked = checked && !(tr && tr.style.display === "none");
+  });
+  updateNewSelCount();
+};
+
+function renderDelPanel(panel) {
+  var data = COMP_RESULT.delNums;
+  panel.innerHTML =
+    '<div style="display:flex;gap:8px;padding:10px 12px;background:var(--s2);border-bottom:1px solid var(--brd);flex-wrap:wrap;align-items:center">' +
+    '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--muted)">' +
+    '<input type="checkbox" id="chk-all-del" style="cursor:pointer;width:14px;height:14px"> Tout sélectionner</label>' +
+    '<span style="font-size:12px;color:var(--muted)" id="del-sel-count">(0 sélectionné)</span><div style="flex:1"></div>' +
+    '<button class="btn btn-dark btn-sm" style="color:var(--red);border-color:var(--red)44;font-size:12px" id="btn-del-archive">📦 Retirer les sélectionnés (archivés)</button></div>' +
+    '<div style="font-size:11px;color:var(--muted);padding:8px 12px">Ces numéros sont dans votre base mais pas sur la facture. Par défaut, ils restent dans la base. ' +
+    'Cochez seulement ceux à retirer : ils iront dans les archives (récupérables).</div>' +
+    '<table><thead><tr style="border-bottom:2px solid var(--red)"><th style="width:32px"></th>' +
+    '<th style="color:var(--red)">MSISDN</th><th style="color:var(--red)">NOM</th><th style="color:var(--red)">FONCTION</th>' +
+    '<th style="color:var(--red)">SOCIÉTÉ</th><th style="color:var(--red)">DOTATION BASE</th></tr></thead><tbody>' +
+    data.map(function (r, i) {
+      return '<tr style="background:' + (i % 2 === 0 ? "var(--tbl-even)" : "var(--tbl-odd)") + '">' +
+        '<td style="text-align:center"><input type="checkbox" class="del-chk" data-msisdn="' + esc(r.msisdn) + '" style="cursor:pointer;width:14px;height:14px"></td>' +
+        '<td class="mono">' + esc(r.msisdn) + '</td><td>' + (esc(r.nom) || "—") + '</td>' +
+        '<td style="font-size:11px;color:var(--dim)">' + (esc(r.fonction) || "—") + '</td>' +
+        '<td><span class="badge" style="background:var(--s2);color:var(--purple);font-size:11px">' + (esc(r.societe) || "—") + '</span></td>' +
+        '<td style="color:var(--red);font-family:var(--mono);font-weight:700">' + (r.dotation ? parseInt(r.dotation).toLocaleString("fr-FR") + " FCFA" : "—") + '</td></tr>';
+    }).join("") + '</tbody></table>';
+  var count = function () {
+    var n = panel.querySelectorAll(".del-chk:checked").length;
+    document.getElementById("del-sel-count").textContent = "(" + n + " sélectionné" + (n > 1 ? "s" : "") + ")";
+  };
+  panel.querySelectorAll(".del-chk").forEach(function (c) { c.onchange = count; });
+  document.getElementById("chk-all-del").onchange = function () {
+    var on = this.checked; panel.querySelectorAll(".del-chk").forEach(function (c) { c.checked = on; }); count();
+  };
+  document.getElementById("btn-del-archive").onclick = async function () {
+    var list = Array.from(panel.querySelectorAll(".del-chk:checked")).map(function (c) { return c.dataset.msisdn; });
+    if (!list.length) { showToast("Sélectionnez au moins un numéro", "warn"); return; }
+    if (!confirm("Retirer " + list.length + " numéro(s) de la base ?\nIls seront conservés dans les archives.")) return;
+    var ok = await archiveNumbers(list, "Absent de la facture MTN " + new Date().toLocaleDateString("fr-FR"));
+    if (!ok) return;
+    saveAll(); try { updateStats(); renderTable(); buildNav(); } catch (e) {}
+    runComparison();
+    showToast("📦 " + list.length + " numéro(s) retiré(s) et archivé(s)");
+  };
+}
