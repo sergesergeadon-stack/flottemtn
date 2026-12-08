@@ -2536,7 +2536,7 @@ function addJournalEntry(entry) {
   entry._uid = entry._uid || uid();
   entry.date = entry.date || fmtNow();
   STATE.journal.unshift(entry);
-  if (STATE.journal.length > 1000) STATE.journal = STATE.journal.slice(0, 1000);
+  if (STATE.journal.length > 20000) STATE.journal = STATE.journal.slice(0, 20000);
   // Sauvegarder dans Supabase immédiatement
   if (DB_CONFIG.enabled && DB_CONFIG.url && DB_CONFIG.key && window.location.protocol !== "file:") {
     var jEntry = {
@@ -5431,6 +5431,6 @@ try { loadAll(); } catch(e) { console.warn('loadAll error:', e); }
 try { applyTheme(); } catch(e) {}
 try { document.getElementById("login-screen").style.display = "flex"; } catch(e) {}
 </script>
-<script src="cloud-v3.js?v=4"></script>
+<script src="cloud-v3.js?v=5"></script>
 </body>
 </html>
